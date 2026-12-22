@@ -69,7 +69,7 @@ MinimizerMapper::MinimizerMapper(const gbwtgraph::GBWTGraph& graph,
     gbwt_graph(graph),
     extender(new GaplessExtender(gbwt_graph, *(get_regular_aligner()))),
     choose_band_padding(algorithms::pad_band_random_walk()),
-    fragment_length_distr(1000,1000,0.95)
+    fragment_length_distr(1000, 1000, FragmentLengthDistribution::DEFAULT_ROBUST_ESTIMATION_FRACTION)
 {
     crash_unless(graph.index != nullptr);
 }
@@ -1525,10 +1525,16 @@ pair<vector<Alignment>, vector<Alignment>> MinimizerMapper::map_paired(Alignment
         }
     }
     
-    // Prepare the RNG for shuffling ties, if needed
-    LazyRNG rng([&]() {
+    // Prepare the RNG for shuffling ties in decisions that involve both reads
+    LazyRNG pair_rng([&]() {
         return aln1.sequence() + aln2.sequence();
     });
+    // Each read gets its own RNG, seeded like single-end mapping, so that the
+    // per-read stages do not depend on how many ties the other read had.
+    std::array<LazyRNG, 2> read_rngs {
+        LazyRNG([&]() { return aln1.sequence(); }),
+        LazyRNG([&]() { return aln2.sequence(); })
+    };
     
     // Minimizers for both reads, sorted by read position.
     std::array<std::vector<Minimizer>, 2> minimizers_in_read_by_read;
@@ -1538,7 +1544,7 @@ pair<vector<Alignment>, vector<Alignment>> MinimizerMapper::map_paired(Alignment
     std::array<VectorView<Minimizer>, 2> minimizers_by_read;
     for (auto r : {0, 1}) {
         minimizers_in_read_by_read[r] = this->find_minimizers(alns[r]->sequence(), funnels[r]);
-        minimizer_score_order_by_read[r] = sort_minimizers_by_score(minimizers_in_read_by_read[r], rng);
+        minimizer_score_order_by_read[r] = sort_minimizers_by_score(minimizers_in_read_by_read[r], read_rngs[r]);
         minimizers_by_read[r] = {minimizers_in_read_by_read[r], minimizer_score_order_by_read[r]};
     }
 
@@ -1663,7 +1669,7 @@ pair<vector<Alignment>, vector<Alignment>> MinimizerMapper::map_paired(Alignment
     //Sort by the sum of the score and coverage of the best cluster for each end
     sort_shuffling_ties(fragment_cluster_indices_by_score.begin(), fragment_cluster_indices_by_score.end(), [&](size_t a, size_t b) {
         return total_coverage(a) + total_score(a) > total_coverage(b) + total_score(b);  
-    }, rng);
+    }, pair_rng);
 
     // How many fragment clusters are at least as good as the one at each index
     vector<size_t> better_cluster_count (max_fragment_num+1); 
@@ -1804,7 +1810,7 @@ pair<vector<Alignment>, vector<Alignment>> MinimizerMapper::map_paired(Alignment
                     return clusters[a].score > clusters[b].score;
                 }
             },
-            0, min_extensions, max_extensions, rng, [&](size_t cluster_num, size_t item_count) -> bool {
+            0, min_extensions, max_extensions, read_rngs[read_num], [&](size_t cluster_num, size_t item_count) -> bool {
                 // Handle sufficiently good clusters 
                 Cluster& cluster = clusters[cluster_num];
                 if (!found_paired_cluster || fragment_cluster_has_pair[cluster.fragment] || 
@@ -1903,7 +1909,7 @@ pair<vector<Alignment>, vector<Alignment>> MinimizerMapper::map_paired(Alignment
 
         // Go through the processed clusters in estimated-score order.
         process_until_threshold_b(cluster_alignment_score_estimates,
-            extension_set_score_threshold, 2, max_alignments, rng, [&](size_t processed_num, size_t item_count) {
+            extension_set_score_threshold, 2, max_alignments, read_rngs[read_num], [&](size_t processed_num, size_t item_count) {
                 // This processed cluster is good enough.
                 // Called in descending score order.
                 
@@ -1964,7 +1970,7 @@ pair<vector<Alignment>, vector<Alignment>> MinimizerMapper::map_paired(Alignment
                     
                     // Do the DP and compute up to 2 alignments
                     best_alignments.emplace_back(aln);
-                    find_optimal_tail_alignments(aln, extensions, rng, best_alignments[0], best_alignments[1]);
+                    find_optimal_tail_alignments(aln, extensions, read_rngs[read_num], best_alignments[0], best_alignments[1]);
 
                     
                     if (track_provenance) {
@@ -2230,7 +2236,7 @@ pair<vector<Alignment>, vector<Alignment>> MinimizerMapper::map_paired(Alignment
             for (auto& index : unpaired_alignments ) {
                 const Alignment& alignment = index.lookup_in(alignments);
                 unpaired_scores[index.read].emplace_back(alignment.score());
-                if (deterministic_beats(alignment.score(), best_score[index.read], rng)) {
+                if (deterministic_beats(alignment.score(), best_score[index.read], pair_rng)) {
                     best_index[index.read] = index;
                     best_score[index.read] = alignment.score();
                 }
@@ -2340,7 +2346,7 @@ pair<vector<Alignment>, vector<Alignment>> MinimizerMapper::map_paired(Alignment
 
             process_until_threshold_a(unpaired_alignments.size(), (std::function<double(size_t)>) [&](size_t i) -> double{
                 return (double) unpaired_alignments.at(i).lookup_in(alignments).score();
-            }, 0, 1, max_rescue_attempts, rng, [&](size_t i, size_t item_count) {
+            }, 0, 1, max_rescue_attempts, pair_rng, [&](size_t i, size_t item_count) {
                 attempted_rescue_from[i] = true;
                 auto& index = unpaired_alignments.at(i);
                 size_t j = index.lookup_in(alignment_indices);
@@ -2377,7 +2383,7 @@ pair<vector<Alignment>, vector<Alignment>> MinimizerMapper::map_paired(Alignment
                     
                     // Use it to possibly declare proper pairing.
                     properly_paired = fragment_dist == std::numeric_limits<int64_t>::max() ? false :
-                        (std::abs(fragment_dist-fragment_length_distr.mean()) <= 6.0*fragment_length_distr.std_dev());
+                        (std::abs(fragment_dist-fragment_length_distr.mean()) <= FragmentLengthDistribution::DEFAULT_FRAGMENT_LENGTH_STD_DEVS * fragment_length_distr.std_dev());
                     
                     // Put it on the alignments
                     set_annotation(mapped_aln,  "fragment_length", distance_to_annotation(fragment_dist));
@@ -2504,7 +2510,7 @@ pair<vector<Alignment>, vector<Alignment>> MinimizerMapper::map_paired(Alignment
 
     process_until_threshold_a(paired_alignments.size(), (std::function<double(size_t)>) [&](size_t i) -> double {
         return paired_scores[i];
-    }, 0, 1, max_multimaps, rng, [&](size_t alignment_num, size_t item_count) {
+    }, 0, 1, max_multimaps, pair_rng, [&](size_t alignment_num, size_t item_count) {
         // This alignment makes it
         // Called in score order
 
@@ -2805,7 +2811,7 @@ pair<vector<Alignment>, vector<Alignment>> MinimizerMapper::map_paired(Alignment
         
         // Annotate top pair with its fragment distance, properly-paired-ness, fragment length distrubution, and secondary scores
         bool properly_paired = distances.front() == std::numeric_limits<int64_t>::max() ? false :
-            (std::abs(distances.front()-fragment_length_distr.mean()) <= 6.0*fragment_length_distr.std_dev()) ;
+            (std::abs(distances.front()-fragment_length_distr.mean()) <= FragmentLengthDistribution::DEFAULT_FRAGMENT_LENGTH_STD_DEVS * fragment_length_distr.std_dev()) ;
         string distribution = "-I " + to_string(fragment_length_distr.mean()) + " -D " + to_string(fragment_length_distr.std_dev());
         for (auto r : {0, 1}) {
             set_annotation(mappings[r].front(), "fragment_length", distance_to_annotation(distances.front()));
@@ -5491,9 +5497,9 @@ void MinimizerMapper::find_optimal_tail_alignments(const Alignment& aln, const v
             // scored in extension_path_scores[extended_seed_num]
             
             // We also have a left tail path and score
-            pair<Path, int64_t> left_tail_result {{}, 0};
+            ScoredPath left_tail_result {{}, 0};
             // And a right tail path and score
-            pair<Path, int64_t> right_tail_result {{}, 0};
+            ScoredPath right_tail_result {{}, 0};
             
             if (!extension.left_full) {
                 // There is a left tail
@@ -5530,7 +5536,7 @@ void MinimizerMapper::find_optimal_tail_alignments(const Alignment& aln, const v
             }
             
             // Compute total score
-            int32_t total_score = extension.score + left_tail_result.second + right_tail_result.second;
+            int32_t total_score = extension.score + left_tail_result.score + right_tail_result.score;
             
             if (show_work) {
                 #pragma omp critical (cerr)
@@ -5546,15 +5552,15 @@ void MinimizerMapper::find_optimal_tail_alignments(const Alignment& aln, const v
             id_t winning_start = winning_score == 0 ? 0 : (winning_left.mapping_size() == 0
                                           ? winning_middle.mapping(0).position().node_id()
                                           : winning_left.mapping(0).position().node_id());
-            id_t current_start = left_tail_result.first.mapping_size() == 0
+            id_t current_start = left_tail_result.path.mapping_size() == 0
                                      ? gbwt_graph.get_id(extension.path.front())
-                                     : left_tail_result.first.mapping(0).position().node_id();
+                                     : left_tail_result.path.mapping(0).position().node_id();
             id_t winning_end = winning_score == 0 ? 0 : (winning_right.mapping_size() == 0
                                   ? winning_middle.mapping(winning_middle.mapping_size() - 1).position().node_id()
                                   : winning_right.mapping(winning_right.mapping_size()-1).position().node_id());
-            id_t current_end = right_tail_result.first.mapping_size() == 0
+            id_t current_end = right_tail_result.path.mapping_size() == 0
                                 ? gbwt_graph.get_id(extension.path.back())
-                                : right_tail_result.first.mapping(right_tail_result.first.mapping_size()-1).position().node_id();
+                                : right_tail_result.path.mapping(right_tail_result.path.mapping_size()-1).position().node_id();
 
             // Is this left tail different from the currently winning left tail?
             bool different_left = winning_start != current_start;
@@ -5574,9 +5580,9 @@ void MinimizerMapper::find_optimal_tail_alignments(const Alignment& aln, const v
                 // Save the score
                 winning_score = total_score;
                 // And the path parts
-                winning_left = std::move(left_tail_result.first);
+                winning_left = std::move(left_tail_result.path);
                 winning_middle = extension.to_path(gbwt_graph, aln.sequence());
-                winning_right = std::move(right_tail_result.first);
+                winning_right = std::move(right_tail_result.path);
 
             } else if ((total_score > second_score || second_score == 0) && different_left && different_right) {
                 // This is the new second best alignment seen so far and it is 
@@ -5585,9 +5591,9 @@ void MinimizerMapper::find_optimal_tail_alignments(const Alignment& aln, const v
                 // Save the score
                 second_score = total_score;
                 // And the path parts
-                second_left = std::move(left_tail_result.first);
+                second_left = std::move(left_tail_result.path);
                 second_middle = extension.to_path(gbwt_graph, aln.sequence());
-                second_right = std::move(right_tail_result.first);
+                second_right = std::move(right_tail_result.path);
             }
 
             return true;
@@ -5624,18 +5630,16 @@ void MinimizerMapper::find_optimal_tail_alignments(const Alignment& aln, const v
 
 //-----------------------------------------------------------------------------
 
-pair<Path, size_t> MinimizerMapper::get_best_alignment_against_any_tree(const vector<TreeSubgraph>& trees,
+MinimizerMapper::ScoredPath MinimizerMapper::get_best_alignment_against_any_tree(const vector<TreeSubgraph>& trees,
     const string& sequence, const Position& default_position, bool pin_left, size_t longest_detectable_gap, LazyRNG& rng) const {
    
     // We want the best alignment, to the base graph, done against any target path
-    Path best_path;
-    // And its score
-    int32_t best_score = 0;
+    ScoredPath best;
     
     if (!sequence.empty()) {
         // We start out with the best alignment being a pure softclip.
         // If we don't have any trees, or all trees are empty, or there's nothing beter, this is what we return.
-        Mapping* m = best_path.add_mapping();
+        Mapping* m = best.path.add_mapping();
         Edit* e = m->add_edit();
         e->set_from_length(0);
         e->set_to_length(sequence.size());
@@ -5646,7 +5650,7 @@ pair<Path, size_t> MinimizerMapper::get_best_alignment_against_any_tree(const ve
         if (show_work) {
             #pragma omp critical (cerr)
             {
-                cerr << log_name() << "First best alignment: " << log_alignment(best_path) << " score " << best_score << endl;
+                cerr << log_name() << "First best alignment: " << log_alignment(best.path) << " score " << best.score << endl;
             }
         }
     }
@@ -5714,33 +5718,33 @@ pair<Path, size_t> MinimizerMapper::get_best_alignment_against_any_tree(const ve
                 }
             }
             
-            if (current_alignment.path().mapping_size() > 0 && deterministic_beats(current_alignment.score(), best_score, rng)) {
+            if (current_alignment.path().mapping_size() > 0 && deterministic_beats(current_alignment.score(), best.score, rng)) {
                 // This is a new best alignment, and it is nonempty.
-                best_path = current_alignment.path();
+                best.path = current_alignment.path();
                 
                 if (!pin_left) {
                     // Un-reverse it if we were pinning right
-                    best_path = reverse_complement_path(best_path, [&](id_t node) { 
+                    best.path = reverse_complement_path(best.path, [&](id_t node) { 
                         return subgraph.get_length(subgraph.get_handle(node, false));
                     });
                 }
                 
                 // Translate from subgraph into base graph and keep it.
-                best_path = subgraph.translate_down(best_path);
-                best_score = current_alignment.score();
+                best.path = subgraph.translate_down(best.path);
+                best.score = current_alignment.score();
                 
                 if (show_work) {
                     #pragma omp critical (cerr)
                     {
                         cerr << log_name() << "New best alignment is "
-                            << log_alignment(best_path) << " score " << best_score << endl;
+                            << log_alignment(best.path) << " score " << best.score << endl;
                     }
                 }
             }
         }
     }
 
-    return make_pair(best_path, best_score);
+    return best;
 }
 
 vector<TreeSubgraph> MinimizerMapper::get_tail_forest(const GaplessExtension& extended_seed,

@@ -59,6 +59,9 @@ void help_paths(char** argv) {
          << "  -F, --extract-fasta       print the paths in FASTA format" << endl
          << "  -c, --coverage            print the coverage stats for selected paths" << endl
          << "                            (not including cycles)" << endl
+         << "  -N, --node-list FILE      given a set of nodes (one per line), print the path" << endl
+         << "                            offsets of each selected path traversing each node" << endl
+
          << "path selection:" << endl
          << "  -p, --paths-file FILE     select paths named in a file (one per line)" << endl
          << "  -Q, --paths-by STR        select paths with the given name prefix" << endl
@@ -67,7 +70,9 @@ void help_paths(char** argv) {
          << "  -G, --generic-paths       select generic, non-reference, non-haplotype paths" << endl
          << "  -R, --reference-paths     select reference paths" << endl
          << "  -H, --haplotype-paths     select haplotype paths" << endl
-         << "      --exclude-sample STR  exclude paths belonging to this sample" << endl
+         << "      --exclude-sample STR  exclude paths belonging to this sample (may repeat;" << endl
+         << "                            with -u, also as cover sources; they stay in the" << endl
+         << "                            graph)" << endl
          << "graph reference computation:" << endl
          << "  -u, --compute-gref        compute graph reference path cover, written as" << endl
          << "                            a gref_ copy of each reference path plus the" << endl
@@ -136,6 +141,7 @@ int main_paths(int argc, char** argv) {
     string path_prefix;
     string sample_name;
     string path_file;
+    string node_list_file;
     bool select_alt_paths = false;
     // What kinds of paths are we interested in?
     // Starts empty, but if the options put nothing in it we will add all senses.
@@ -153,7 +159,7 @@ int main_paths(int argc, char** argv) {
     bool compute_gref = false;
     int64_t min_gref_length = 50;
     string gref_segments_file;
-    string exclude_sample;
+    unordered_set<string> excluded_samples;
 
     constexpr int OPT_PROGRESS = 1001;
     constexpr int OPT_GREF_SEGMENTS = 1002;
@@ -188,6 +194,7 @@ int main_paths(int argc, char** argv) {
             {"reference-paths", no_argument, 0, 'R'},
             {"haplotype-paths", no_argument, 0, 'H'},
             {"coverage", no_argument, 0, 'c'},            
+            {"node-list", required_argument, 0, 'N'},
             {"overlay", no_argument, 0, 'o'},
             {"threads", required_argument, 0, 't'},
             {"progress", no_argument, 0, OPT_PROGRESS},
@@ -207,7 +214,7 @@ int main_paths(int argc, char** argv) {
         };
 
         int option_index = 0;
-        c = getopt_long (argc, argv, "h?LXv:x:g:Q:VEMCFAS:drnaGRHp:coTq:t:ul:",
+        c = getopt_long (argc, argv, "h?LXv:x:g:Q:VEMCFAS:drnaGRHp:cN:oTq:t:ul:",
                 long_options, &option_index);
 
         // Detect the end of the options.
@@ -326,6 +333,11 @@ int main_paths(int argc, char** argv) {
             overlay = true;
             break;
 
+        case 'N':
+            node_list_file = require_exists(logger, optarg);
+            output_formats++;
+            break;
+
         case 'T':
             logger.warn() << "option -T/--threads-old is obsolete; use -t/--threads" << std::endl;
             break;
@@ -358,7 +370,11 @@ int main_paths(int argc, char** argv) {
             break;
 
         case OPT_EXCLUDE_SAMPLE:
-            exclude_sample = optarg;
+            // This name would exclude every path that has no sample.
+            if (optarg == PathMetadata::NO_SAMPLE_NAME) {
+                logger.error() << "--exclude-sample needs a sample name" << std::endl;
+            }
+            excluded_samples.insert(optarg);
             break;
 
         case 'h':
@@ -408,7 +424,7 @@ int main_paths(int argc, char** argv) {
         }
     } 
     if (output_formats != 1) {
-        logger.error() << "one output format (-X, -A, -d, -r, -n, -L, -F, -E, -C or -c) "
+        logger.error() << "one output format (-X, -A, -d, -r, -n, -L, -F, -E, -C, -c or -N) "
                        << "must be specified" << std::endl;
     }
     if (selection_criteria > 1) {
@@ -429,13 +445,16 @@ int main_paths(int argc, char** argv) {
     if (compute_gref && !gbwt_file.empty()) {
         logger.error() << "gref computation only works on embedded graph paths, not GBWT threads" << std::endl;
     }
+    if (!node_list_file.empty() && !gbwt_file.empty()) {
+        logger.error() << "--node-list only works on embedded graph paths, not GBWT threads" << std::endl;
+    }
     if (compute_gref && path_prefix.empty()) {
         logger.error() << "--compute-gref requires -Q to select reference path(s)" << std::endl;
     }
     if (!gref_segments_file.empty() && !compute_gref) {
         logger.error() << "--gref-segs requires --compute-gref" << std::endl;
     }
-    if (!exclude_sample.empty() && !sample_name.empty() && exclude_sample == sample_name) {
+    if (!sample_name.empty() && excluded_samples.count(sample_name)) {
         logger.error() << "--exclude-sample and --sample cannot specify the same sample" << std::endl;
     }
 
@@ -502,8 +521,10 @@ int main_paths(int argc, char** argv) {
             return 1;
         }
 
-        // Collect reference paths matching the prefix from -Q
+        // Collect reference paths matching the prefix from -Q, and note which excluded
+        // samples have paths in the graph.
         unordered_set<path_handle_t> ref_paths;
+        unordered_set<string> excluded_samples_found;
         graph->for_each_path_handle([&](path_handle_t ph) {
             string path_name = graph->get_path_name(ph);
             // Skip anything already in the gref namespace: a previous cover is about to
@@ -511,14 +532,30 @@ int main_paths(int argc, char** argv) {
             if (GrefCover::is_gref_derived(path_name)) {
                 return;
             }
-            if (path_name.compare(0, path_prefix.size(), path_prefix) == 0) {
-                if (!exclude_sample.empty() &&
-                    graph->get_sample_name(ph) == exclude_sample) {
+            if (!excluded_samples.empty()) {
+                string sample = graph->get_sample_name(ph);
+                if (excluded_samples.count(sample)) {
+                    excluded_samples_found.insert(sample);
                     return;
                 }
+            }
+            if (path_name.compare(0, path_prefix.size(), path_prefix) == 0) {
                 ref_paths.insert(ph);
             }
         });
+        // An excluded sample with no paths is no error, since a graph can lack a sample,
+        // as a chrY graph lacks an XX sample.  But a misspelled name excludes nothing, and
+        // nothing else in the output would show it.
+        vector<string> excluded_samples_missing;
+        for (const string& sample : excluded_samples) {
+            if (!excluded_samples_found.count(sample)) {
+                excluded_samples_missing.push_back(sample);
+            }
+        }
+        std::sort(excluded_samples_missing.begin(), excluded_samples_missing.end());
+        for (const string& sample : excluded_samples_missing) {
+            logger.warn() << "--exclude-sample " << sample << " matches no path in the graph" << std::endl;
+        }
         if (ref_paths.empty()) {
             logger.error() << "no paths found matching prefix: " << path_prefix << std::endl;
             return 1;
@@ -564,6 +601,7 @@ int main_paths(int argc, char** argv) {
         // Compute and apply gref cover
         GrefCover cover;
         cover.set_verbose(progress);
+        cover.set_excluded_samples(excluded_samples);
         cover.clear(mutable_graph);
         cover.compute(graph, &distance_index, ref_paths, min_gref_length);
 
@@ -686,13 +724,13 @@ int main_paths(int argc, char** argv) {
             }
         }
 
-        if (!exclude_sample.empty()) {
+        if (!excluded_samples.empty()) {
             std::vector<gbwt::size_type> filtered_ids;
             filtered_ids.reserve(thread_ids.size());
             for (gbwt::size_type id : thread_ids) {
                 PathSense sense = gbwtgraph::get_path_sense(*gbwt_index, id, gbwt_reference_samples);
                 std::string sample = gbwtgraph::get_path_sample_name(*gbwt_index, id, sense);
-                if (sample != exclude_sample) {
+                if (!excluded_samples.count(sample)) {
                     filtered_ids.push_back(id);
                 }
             }
@@ -794,8 +832,8 @@ int main_paths(int argc, char** argv) {
                     if (graph->has_path(name)) {
                         auto path_handle = graph->get_path_handle(name);
                         if (path_senses.count(graph->get_sense(path_handle))) {
-                            if (!exclude_sample.empty() &&
-                                graph->get_sample_name(path_handle) == exclude_sample) {
+                            if (!excluded_samples.empty() &&
+                                excluded_samples.count(graph->get_sample_name(path_handle))) {
                                 continue;
                             }
                             // But only take those with senses we want.
@@ -821,9 +859,9 @@ int main_paths(int argc, char** argv) {
                 graph->for_each_path_matching(&path_senses, sample_name_filter, locus_name_filter,
                     [&](const path_handle_t& path_handle) {
 
-                    // Filter out excluded sample
-                    if (!exclude_sample.empty() &&
-                        graph->get_sample_name(path_handle) == exclude_sample) {
+                    // Filter out excluded samples
+                    if (!excluded_samples.empty() &&
+                        excluded_samples.count(graph->get_sample_name(path_handle))) {
                         return;
                     }
 
@@ -1000,6 +1038,64 @@ int main_paths(int argc, char** argv) {
                 }
                 cout << std::endl;
             });
+        } else if (!node_list_file.empty()) { 
+            // For each node in the file and for each selected path, write the node id, the path, and the offsets of the node in the path as TSV of:
+            // node_id, path:start-end
+
+
+            // If we want node offsets, we need a PathPositionHandleGraph
+            // Get a list of paths to include in the path position overlay
+            std::unordered_set<std::string> paths_set;
+            for_each_selected_path([&](path_handle_t path_handle) { 
+                paths_set.emplace(graph->get_path_name(path_handle));
+            });
+
+            bdsg::PathPositionOverlayHelper overlay_helper;
+            bdsg::PathPositionHandleGraph* path_position_graph = overlay_helper.apply(path_handle_graph.get(), paths_set);
+
+            // Now get the output
+
+            std::cout << "node_id\tpath_offset" << std::endl;
+            ifstream nli;
+            nli.open(node_list_file);
+            if (!nli.good()){
+                cerr << "[vg paths] error, unable to open the node list input file " << node_list_file << endl;
+                exit(1);
+            }
+
+            string line;
+            while (getline(nli, line)){
+                for (auto& idstr : split_delims(line, " \t")) {
+                    nid_t node_id = parse<nid_t>(idstr.c_str());
+                    if (! path_position_graph->has_node(node_id)) {
+                        std::cerr << "[vg paths] warning: node id " << node_id << " is not in graph. Skipping..." << std::endl;
+                        continue;
+                    }
+                    handle_t node_handle = path_position_graph->get_handle(node_id);
+                    size_t node_length = path_position_graph->get_sequence(node_handle).size();
+
+                    // Go through each path step on the node
+                    path_position_graph->for_each_step_on_handle(node_handle, [&](const step_handle_t& step_handle) {
+
+                        // For each path we're interested in, if this is the same path as on the step, write something
+                        // TODO: It would be more efficient to check if the path passes the user-specified filters but
+                        //       I'd rather reuse this function than write my own
+                        for_each_selected_path([&](path_handle_t path_handle) { 
+                            if (path_handle == path_position_graph->get_path_handle_of_step(step_handle)) {
+                                size_t node_offset = path_position_graph->get_position_of_step(step_handle);
+                                std::cout << node_id << "\t" << path_position_graph->get_path_name(path_handle) << ":"
+                                          << node_offset << "-"
+                                          << node_offset + node_length << std::endl;  
+
+                                //return false to ignore the rest of the paths
+                            }
+                        });
+                        return true;
+                    });
+                }
+            }
+            nli.close();
+
         } else {
             if (list_metadata) {
                 // Add a header

@@ -1,6 +1,7 @@
 #include "gfa.hpp"
 #include "utility.hpp"
 #include "path.hpp"
+#include "../artifacts/ordered_parallel_output.hpp"
 #include <sstream>
 
 #include <gbwtgraph/utils.h>
@@ -9,38 +10,85 @@ namespace vg {
 
 using namespace std;
 
+/// The parts of the GFA W line for a path that depend on that path alone. The
+/// start and end offsets of the line are left out, because they can depend on
+/// the W lines written before it.
+struct GFAWalk {
+    /// The walk field: each visit as `>id` or `<id`.
+    string visits;
+    /// The length of the sequence in bp.
+    size_t length = 0;
+};
+
 /// Determine if a path should be written as a GFA W line or a GFA P line.
 static bool should_write_as_w_line(const PathHandleGraph* graph, path_handle_t path_handle);
-/// Write out a W line for a path. Uses a map to keep track of fake offset
-/// ranges used to distinguish multiple phase blocks without their own
-/// subranges on a haplotype, since GFA doesn't support them.
-static void write_w_line(const PathHandleGraph* graph, ostream& out, path_handle_t path_handle, unordered_map<tuple<string, int64_t, string>, size_t>& fake_subrange_end);
 
-void graph_to_gfa(const PathHandleGraph* graph, ostream& out, const set<string>& rgfa_paths,
-                  bool rgfa_pline, bool use_w_lines) {
-    
+/// Return the walk field of the W line for a path, and the length of the path.
+static GFAWalk build_walk(const PathHandleGraph* graph, path_handle_t path_handle);
+
+/// Write the W line for a path, given its walk field.
+///
+/// GFA has no field for the phase block. A path with a phase block and no
+/// subrange starts at the larger of its phase block number and the end of the
+/// previous such path on its sample, haplotype and contig. fake_subrange_end
+/// holds those ends, so the offsets depend on the order of the calls. Exit if
+/// a path with a subrange follows such a path.
+static void write_w_line(
+    const PathHandleGraph* graph, ostream& out, path_handle_t path_handle, const GFAWalk& walk,
+    unordered_map<tuple<string, int64_t, string>, size_t>& fake_subrange_end
+);
+
+void graph_to_gfa(
+    const PathHandleGraph* graph, ostream& out,
+    const set<string>& rgfa_paths, bool include_rgfa_paths,
+    bool use_w_lines, size_t threads
+) {
     // TODO: Support sorting nodes, paths, and/or edges for canonical output
     // TODO: Use a NamedNodeBackTranslation (or forward translation?) to properly round-trip GFA that has had to be chopped.
-    
-    // Compute reference-sense sample header tags
+
+    write_gfa_header(graph, out, rgfa_paths, include_rgfa_paths);
+    write_gfa_nodes(graph, out, rgfa_paths);
+    write_gfa_edges(graph, out);
+    write_gfa_paths(graph, out, rgfa_paths, include_rgfa_paths, use_w_lines, threads);
+}
+
+/// Return the samples of the reference paths that will be written as P or W
+/// lines. A reference path named in rgfa_paths is written only as rGFA tags,
+/// unless include_rgfa_paths is set.
+static gbwtgraph::sample_name_set reference_samples_for_gfa(
+    const PathHandleGraph* graph,
+    const set<string>& rgfa_paths, bool include_rgfa_paths
+) {
     gbwtgraph::sample_name_set reference_samples;
     graph->for_each_path_matching({PathSense::REFERENCE}, {}, {}, [&](const path_handle_t& h) {
-            if (!rgfa_paths.count(graph->get_path_name(h)) || rgfa_pline) {
-                // If it is going to be something other than an rGFA path,
-                // we'll have to convey its reference-ness another way.
+            if (!rgfa_paths.count(graph->get_path_name(h)) || include_rgfa_paths) {
                 reference_samples.insert(graph->get_sample_name(h));
             }
         });
+    return reference_samples;
+}
+
+void write_gfa_header(const PathHandleGraph* graph, ostream& out, const set<string>& rgfa_paths, bool include_rgfa_paths) {
+    gbwtgraph::sample_name_set reference_samples = reference_samples_for_gfa(graph, rgfa_paths, include_rgfa_paths);
     
-    // Start with the header for a GFA1.1 file
+    // Start with the header for a GFA version 1.1 file
     out << "H\tVN:Z:1.1";
     if (!reference_samples.empty()) {
         // Include a reference sample name tag if we have reference paths.
         out << "\t" << gbwtgraph::REFERENCE_SAMPLE_LIST_GFA_TAG << ":Z:" << gbwtgraph::compose_reference_samples_tag(reference_samples);
     }
     out << "\n";
+}
 
-    //Compute the rGFA tags of given paths (todo: support non-zero ranks)
+/// Map each node that a path named in rgfa_paths visits to that path and the
+/// offset of the node on it. If several of the paths visit a node, the first
+/// path in name order wins.
+/// Throws std::runtime_error if one of the paths visits a node in reverse
+/// orientation, because rGFA tags describe only forward visits.
+static unordered_map<nid_t, pair<path_handle_t, size_t>> rgfa_node_offsets(
+    const PathHandleGraph* graph, const set<string>& rgfa_paths
+) {
+    // TODO: Support non-zero ranks.
     unordered_map<nid_t, pair<path_handle_t, size_t>> node_offsets;
     for (const string& path_name : rgfa_paths) {
         path_handle_t path_handle = graph->get_path_handle(path_name);
@@ -63,8 +111,12 @@ void graph_to_gfa(const PathHandleGraph* graph, ostream& out, const set<string>&
                 offset += graph->get_length(handle);
             });
     }
+    return node_offsets;
+}
+
+void write_gfa_nodes(const PathHandleGraph* graph, ostream& out, const set<string>& rgfa_paths) {
+    unordered_map<nid_t, pair<path_handle_t, size_t>> node_offsets = rgfa_node_offsets(graph, rgfa_paths);
   
-    //Go through each node in the graph
     graph->for_each_handle([&](const handle_t& h) {
         out << "S\t";
         nid_t node_id = graph->get_id(h);
@@ -80,7 +132,9 @@ void graph_to_gfa(const PathHandleGraph* graph, ostream& out, const set<string>&
         out << "\n"; // Writing `std::endl` would flush the buffer.
         return true;
     });
+}
 
+void write_gfa_edges(const HandleGraph* graph, ostream& out) {
     graph->for_each_edge([&](const edge_t& h) {
         
         nid_t from_id = graph->get_id(h.first);
@@ -106,8 +160,11 @@ void graph_to_gfa(const PathHandleGraph* graph, ostream& out, const set<string>&
             << "\t" << to_id << "\t" << (to_is_reverse ? '-' : '+') << "\t0M\n"; // Writing `std::endl` would flush the buffer.
         return true;
     }, false);
-    
-    // Sort the paths by name, making sure to treat subpath coordinates numerically
+}
+
+/// Return all paths in the graph, sorted by name. Paths whose names differ
+/// only in the subrange are sorted by the subrange, compared as numbers.
+static vector<path_handle_t> paths_sorted_by_name(const PathHandleGraph* graph) {
     vector<path_handle_t> path_handles;
     graph->for_each_path_matching(nullptr, nullptr, nullptr, [&](const path_handle_t& h) {
             path_handles.push_back(h);
@@ -126,49 +183,109 @@ void graph_to_gfa(const PathHandleGraph* graph, ostream& out, const set<string>&
             }
             return false;
         });
+    return path_handles;
+}
 
+/// Build the P line for a path.
+static string build_p_line(const PathHandleGraph* graph, path_handle_t path_handle) {
+    string line = "P\t";
+    line += graph->get_path_name(path_handle);
+    line += '\t';
+
+    bool first = true;
+    graph->for_each_step_in_path(path_handle, [&](const step_handle_t& ph) {
+        handle_t step_handle = graph->get_handle_of_step(ph);
+
+        if (!first) {
+            line += ',';
+        }
+        line += std::to_string(graph->get_id(step_handle));
+        line += (graph->get_is_reverse(step_handle) ? '-' : '+');
+        first = false;
+        return true;
+    });
+
+    line += "\t*\n";
+    return line;
+}
+
+/// The batch cost limit per thread for build_and_write_in_order(), in path
+/// steps. The lines of 10 million steps take about 100 to 200 MB.
+constexpr size_t PATH_STEPS_PER_THREAD_IN_BATCH = 10 * 1000 * 1000;
+
+/// Build an Item for each path with build(path), and pass the items to
+/// write(path, item) in the order of the paths. An Item is a GFA line or a
+/// part of one.
+template<class Item, class Build, class Write>
+static void build_and_write_paths_in_order(
+    const PathHandleGraph* graph, const vector<path_handle_t>& paths, size_t threads,
+    const Build& build, const Write& write
+) {
+    // The cost of a path is its steps plus one, so that empty paths count too.
+    build_and_write_in_order<Item>(
+        paths.size(), threads, PATH_STEPS_PER_THREAD_IN_BATCH,
+        [&](size_t i) {
+            return graph->get_step_count(paths[i]) + 1;
+        },
+        [&](size_t i) {
+            return build(paths[i]);
+        },
+        [&](size_t i, const Item& item) {
+            write(paths[i], item);
+        }
+    );
+}
+
+void write_gfa_paths(
+    const PathHandleGraph* graph, ostream& out,
+    const set<string>& rgfa_paths, bool include_rgfa_paths,
+    bool use_w_lines, size_t threads
+) {
+    gbwtgraph::sample_name_set reference_samples = reference_samples_for_gfa(graph, rgfa_paths, include_rgfa_paths);
+    vector<path_handle_t> path_handles = paths_sorted_by_name(graph);
+
+    vector<path_handle_t> p_line_paths;
     vector<path_handle_t> w_line_paths;
-
-    // Paths as P-lines
     for (const path_handle_t& h : path_handles) {
         auto path_name = graph->get_path_name(h);
-        if (rgfa_pline || !rgfa_paths.count(path_name)) {
+        if (include_rgfa_paths || !rgfa_paths.count(path_name)) {
             if (graph->get_sense(h) != PathSense::REFERENCE && reference_samples.count(graph->get_sample_name(h))) {
                 // We have a mix of reference and non-reference paths on the same sample which GFA can't handle.
                 cerr << "warning [gfa]: path " << path_name << " will be interpreted as reference sense "
                      << "because reference paths exist on its sample" << endl;
             }
-        
+
             if (use_w_lines && should_write_as_w_line(graph, h)) {
                 w_line_paths.push_back(h);
             } else {
-                out << "P\t";
-                out << path_name << "\t";
-                
-                bool first = true;
-                graph->for_each_step_in_path(h, [&](const step_handle_t& ph) {
-                    handle_t step_handle = graph->get_handle_of_step(ph);
-                    
-                    if (!first) {
-                        out << ',';
-                    }
-                    out << graph->get_id(step_handle);
-                    out << (graph->get_is_reverse(step_handle) ? '-' : '+');
-                    first = false;
-                    return true;
-                });
-                
-                out << "\t*" << "\n";
+                p_line_paths.push_back(h);
             }
         }
     }
-    
+
+    // Paths as P-lines
+    build_and_write_paths_in_order<string>(
+        graph, p_line_paths, threads,
+        [&](path_handle_t h) {
+            return build_p_line(graph, h);
+        },
+        [&](path_handle_t, const string& line) {
+            out << line;
+        }
+    );
+
     // Paths as W-lines
     {
         unordered_map<tuple<string, int64_t, string>, size_t> fake_subrange_end;
-        for (const path_handle_t& h : w_line_paths) {
-            write_w_line(graph, out, h, fake_subrange_end);
-        }
+        build_and_write_paths_in_order<GFAWalk>(
+            graph, w_line_paths, threads,
+            [&](path_handle_t h) {
+                return build_walk(graph, h);
+            },
+            [&](path_handle_t h, const GFAWalk& walk) {
+                write_w_line(graph, out, h, walk, fake_subrange_end);
+            }
+        );
     }
 }
 
@@ -187,7 +304,21 @@ bool should_write_as_w_line(const PathHandleGraph* graph, path_handle_t path_han
     return true;
 }
 
-void write_w_line(const PathHandleGraph* graph, ostream& out, path_handle_t path_handle, unordered_map<tuple<string, int64_t, string>, size_t>& fake_subrange_end) {
+GFAWalk build_walk(const PathHandleGraph* graph, path_handle_t path_handle) {
+    GFAWalk walk;
+    graph->for_each_step_in_path(path_handle, [&](step_handle_t step_handle) {
+            handle_t handle = graph->get_handle_of_step(step_handle);
+            walk.visits += (graph->get_is_reverse(handle) ? '<' : '>');
+            walk.visits += std::to_string(graph->get_id(handle));
+            walk.length += graph->get_length(handle);
+        });
+    return walk;
+}
+
+void write_w_line(
+    const PathHandleGraph* graph, ostream& out, path_handle_t path_handle, const GFAWalk& walk,
+    unordered_map<tuple<string, int64_t, string>, size_t>& fake_subrange_end
+) {
     // Extract the path metadata
     string sample = graph->get_sample_name(path_handle);
     string contig = graph->get_locus_name(path_handle);
@@ -217,12 +348,7 @@ void write_w_line(const PathHandleGraph* graph, ostream& out, path_handle_t path
         hap_index = 0;
     }
      
-    // Get the path length.
-    // TODO: sniff if the graph has this cached somehow?
-    size_t path_length = 0 ;
-    graph->for_each_step_in_path(path_handle, [&](step_handle_t step_handle) {
-            path_length += graph->get_length(graph->get_handle_of_step(step_handle));
-        });
+    size_t path_length = walk.length;
 
     if (end_offset != 0 && start_offset + path_length != end_offset) {
         cerr << "[gfa] warning: incorrect end offset (" << end_offset << ") extracted from from path name " << graph->get_path_name(path_handle)
@@ -256,12 +382,7 @@ void write_w_line(const PathHandleGraph* graph, ostream& out, path_handle_t path
     }
 
     out << "W\t" << sample << "\t" << hap_index << "\t" << contig << "\t" << start_offset << "\t" << (start_offset + path_length) << "\t";
-
-    graph->for_each_step_in_path(path_handle, [&](step_handle_t step_handle) {
-            handle_t handle = graph->get_handle_of_step(step_handle);
-            out << (graph->get_is_reverse(handle) ? "<" : ">") << graph->get_id(handle);
-        });
-    out << "\n";
+    out << walk.visits << "\n";
 
     if (subrange == PathMetadata::NO_SUBRANGE && phase_block != PathMetadata::NO_PHASE_BLOCK) {
         // Record back the space used in the fake coordinates
