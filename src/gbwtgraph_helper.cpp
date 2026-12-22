@@ -482,7 +482,9 @@ using payload_t = ZipCode::payload_type;
 // pass in `hash_table_size` cells. The library inserts every kmer into one table inside a critical
 // section, so threads mostly wait for each other. Here the cells are split into shards chosen by
 // the high bits of the kmer hash, each with its own lock. A kmer always goes to the same shard, so
-// the shards hold exactly what the single table would, the result is the same, and so is memory use.
+// the shards hold what the single table would, and the result is the same. The one difference is
+// that a kmer's hits are no longer added once it has more than `threshold` of them: it is frequent
+// by then whatever follows. Memory use is the same, less the hits not kept.
 static std::vector<key_type> sharded_frequent_kmers(const gbwtgraph::GBWTGraph& graph, size_t k,
                                                     size_t threshold, size_t hash_table_size,
                                                     bool progress) {
@@ -559,8 +561,14 @@ static std::vector<key_type> sharded_frequent_kmers(const gbwtgraph::GBWTGraph& 
                     end++;
                 }
                 std::lock_guard<std::mutex> lock(shards[shard]->mutex);
+                index_type& index = shards[shard]->index;
                 for (size_t i = start; i < end; i++) {
-                    shards[shard]->index.insert(data[i].key, value_type(data[i].pos, nullptr), data[i].hash);
+                    // A kmer with more than `threshold` hits is frequent already. Skipping its
+                    // further hits keeps the most repeated kmers from holding up their shard.
+                    if (index.count(data[i].key, data[i].hash) > threshold) {
+                        continue;
+                    }
+                    index.insert(data[i].key, value_type(data[i].pos, nullptr), data[i].hash);
                 }
             }
             data.clear();
